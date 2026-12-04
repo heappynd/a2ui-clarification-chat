@@ -16,8 +16,36 @@
   --color-muted: #f1f5f9;
   --color-muted-foreground: #64748b;
   --color-sidebar: #f8fafc;
+
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
 }
 
 html {
   background-color: #f8fafc;
+}
+
+body {
+  margin: 0;
+}
+
+/* 更细的滚动条，贴近通用 AI 网页端 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  border-radius: 9999px;
+  background-color: #cbd5e1;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
 }

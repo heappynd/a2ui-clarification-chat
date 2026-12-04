@@ -11,6 +11,22 @@ import {
 } from '@a2ui/agent';
 import { Catalog, basicCatalog } from '@a2ui/web_core/v1_0';
 import { CLARIFY_CATALOG_ID, ClarificationWizardApi } from '../shared/clarify-schema.js';
+import {
+  addMessage,
+  createConversation,
+  deleteConversation,
+  findConversation,
+  getConversationDetail,
+  initDb,
+  isDbReady,
+  listConversations,
+  loadHistory,
+  renameConversation,
+  resolveClarifications,
+  titleFromPrompt,
+  touchConversationTitle,
+  type LlmHistoryMessage,
+} from './db.js';
 
 // 加载 server/.env（存在时），方便本地配置 LLM 凭据
 const envPath = new URL('.env', import.meta.url);
@@ -78,7 +94,7 @@ function buildFinalSystemPrompt(): string {
 // 2. 真实大模型流式调用（兼容 OpenAI / DeepSeek / 通义千问等接口）
 async function callLLMStream(
   systemPrompt: string,
-  userMessage: string,
+  messages: LlmHistoryMessage[],
   onText: (text: string) => void,
   signal: AbortSignal,
 ): Promise<void> {
@@ -100,10 +116,7 @@ async function callLLMStream(
     body: JSON.stringify({
       model,
       stream: true,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userMessage },
-      ],
+      messages: [{ role: 'system', content: systemPrompt }, ...messages],
     }),
     signal,
   });
@@ -185,7 +198,17 @@ function emitPart(res: Response, part: StreamPart): void {
   }
 }
 
-async function streamLlmReply(res: Response, systemPrompt: string, userMessage: string): Promise<void> {
+interface CollectedReply {
+  text: string;
+  a2uiMessages: unknown[];
+}
+
+async function streamLlmReply(
+  res: Response,
+  systemPrompt: string,
+  messages: LlmHistoryMessage[],
+): Promise<CollectedReply> {
+  const result: CollectedReply = { text: '', a2uiMessages: [] };
   const controller = new AbortController();
   const onClose = () => {
     if (!res.writableEnded) controller.abort();
@@ -200,13 +223,17 @@ async function streamLlmReply(res: Response, systemPrompt: string, userMessage: 
   const stream = a2uiProcessor.openStream({ afterRejectedBlock: 'continue' });
 
   const emitParts = (parts: StreamPart[]) => {
-    for (const part of parts) emitPart(res, part);
+    for (const part of parts) {
+      if (part.type === 'text') result.text += part.text;
+      if (part.type === 'a2ui') result.a2uiMessages.push(...part.a2ui);
+      emitPart(res, part);
+    }
   };
 
   try {
     await callLLMStream(
       systemPrompt,
-      userMessage,
+      messages,
       (chunk) => {
         try {
           emitParts(stream.feed(chunk));
@@ -229,18 +256,26 @@ async function streamLlmReply(res: Response, systemPrompt: string, userMessage: 
 
     sendSse(res, 'done', {});
   } catch (err) {
-    if (controller.signal.aborted) return;
-    const message = err instanceof Error ? err.message : String(err);
-    sendSse(res, 'error', { message });
+    if (!controller.signal.aborted) {
+      const message = err instanceof Error ? err.message : String(err);
+      sendSse(res, 'error', { message });
+    }
   } finally {
     clearInterval(heartbeat);
     res.off('close', onClose);
     if (!res.writableEnded) res.end();
   }
+
+  return result;
 }
 
 // 最终方案是纯 Markdown 文本，直接按文本流输出，不再交给 A2UI 解析器
-async function streamTextReply(res: Response, systemPrompt: string, userMessage: string): Promise<void> {
+async function streamTextReply(
+  res: Response,
+  systemPrompt: string,
+  messages: LlmHistoryMessage[],
+): Promise<CollectedReply> {
+  const result: CollectedReply = { text: '', a2uiMessages: [] };
   const controller = new AbortController();
   const onClose = () => {
     if (!res.writableEnded) controller.abort();
@@ -254,19 +289,45 @@ async function streamTextReply(res: Response, systemPrompt: string, userMessage:
   try {
     await callLLMStream(
       systemPrompt,
-      userMessage,
-      (chunk) => sendSse(res, 'text', { text: chunk }),
+      messages,
+      (chunk) => {
+        result.text += chunk;
+        sendSse(res, 'text', { text: chunk });
+      },
       controller.signal,
     );
     sendSse(res, 'done', {});
   } catch (err) {
-    if (controller.signal.aborted) return;
-    const message = err instanceof Error ? err.message : String(err);
-    sendSse(res, 'error', { message });
+    if (!controller.signal.aborted) {
+      const message = err instanceof Error ? err.message : String(err);
+      sendSse(res, 'error', { message });
+    }
   } finally {
     clearInterval(heartbeat);
     res.off('close', onClose);
     if (!res.writableEnded) res.end();
+  }
+
+  return result;
+}
+
+async function persistAssistant(
+  conversationId: string | null,
+  text: string,
+  a2uiMessages?: unknown[],
+): Promise<void> {
+  if (!conversationId) return;
+  if (!text.trim() && !a2uiMessages?.length) return;
+
+  try {
+    await addMessage(
+      conversationId,
+      'assistant',
+      text,
+      a2uiMessages?.length ? { a2uiMessages, resolved: false } : null,
+    );
+  } catch (err) {
+    console.error('[chat] 保存助手消息失败：', err);
   }
 }
 
@@ -326,14 +387,142 @@ const MOCK_CLARIFY_MESSAGES = [
   },
 ];
 
-// 4. 聊天接口（SSE）
+// 4. 历史记录 REST 接口
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, db: isDbReady() });
+});
+
+app.get('/api/conversations', async (_req, res) => {
+  if (!isDbReady()) {
+    res.status(503).json({ error: '数据库未就绪，请先启动 Docker 数据库' });
+    return;
+  }
+  try {
+    res.json({ conversations: await listConversations() });
+  } catch (err) {
+    console.error('[api] 读取会话列表失败：', err);
+    res.status(500).json({ error: '读取会话列表失败' });
+  }
+});
+
+app.post('/api/conversations', async (req, res) => {
+  if (!isDbReady()) {
+    res.status(503).json({ error: '数据库未就绪，请先启动 Docker 数据库' });
+    return;
+  }
+  try {
+    const title = typeof req.body?.title === 'string' ? req.body.title : '新对话';
+    res.status(201).json({ conversation: await createConversation(title) });
+  } catch (err) {
+    console.error('[api] 创建会话失败：', err);
+    res.status(500).json({ error: '创建会话失败' });
+  }
+});
+
+app.get('/api/conversations/:id', async (req, res) => {
+  if (!isDbReady()) {
+    res.status(503).json({ error: '数据库未就绪，请先启动 Docker 数据库' });
+    return;
+  }
+  try {
+    const conversation = await getConversationDetail(req.params.id);
+    if (!conversation) {
+      res.status(404).json({ error: '会话不存在' });
+      return;
+    }
+    res.json({ conversation });
+  } catch (err) {
+    console.error('[api] 读取会话失败：', err);
+    res.status(500).json({ error: '读取会话失败' });
+  }
+});
+
+app.patch('/api/conversations/:id', async (req, res) => {
+  if (!isDbReady()) {
+    res.status(503).json({ error: '数据库未就绪，请先启动 Docker 数据库' });
+    return;
+  }
+  try {
+    const title = typeof req.body?.title === 'string' ? req.body.title : '';
+    const updated = await renameConversation(req.params.id, title);
+    if (!updated) {
+      res.status(404).json({ error: '会话不存在或标题为空' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[api] 重命名会话失败：', err);
+    res.status(500).json({ error: '重命名会话失败' });
+  }
+});
+
+app.delete('/api/conversations/:id', async (req, res) => {
+  if (!isDbReady()) {
+    res.status(503).json({ error: '数据库未就绪，请先启动 Docker 数据库' });
+    return;
+  }
+  try {
+    const removed = await deleteConversation(req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: '会话不存在' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[api] 删除会话失败：', err);
+    res.status(500).json({ error: '删除会话失败' });
+  }
+});
+
+// 5. 聊天接口（SSE）
 app.post('/api/chat', async (req, res) => {
   const { prompt, action, answersPayload } = req.body ?? {};
+  const requestedConversationId =
+    typeof req.body?.conversationId === 'string' ? req.body.conversationId : null;
+  const isAction = action?.name === 'submit_clarification';
+  const userPrompt = typeof prompt === 'string' ? prompt.trim() : '';
 
   openSse(res);
 
+  let conversationId: string | null = null;
+  let history: LlmHistoryMessage[] = [];
+
+  // 先落库，再开始流式输出，这样刷新页面也能恢复历史
+  if (isDbReady()) {
+    try {
+      let conversation = requestedConversationId
+        ? await findConversation(requestedConversationId)
+        : null;
+      if (!conversation) {
+        conversation = await createConversation(userPrompt || '新对话');
+      }
+      conversationId = conversation.id;
+      history = await loadHistory(conversationId);
+
+      if (isAction) {
+        await resolveClarifications(conversationId);
+      } else if (userPrompt) {
+        await addMessage(conversationId, 'user', userPrompt);
+        await touchConversationTitle(conversationId, userPrompt);
+        // 用户跳过旧卡片、直接发了新问题，旧卡片视为已过期
+        await resolveClarifications(conversationId);
+      }
+
+      const title =
+        conversation.title === '新对话' && userPrompt
+          ? titleFromPrompt(userPrompt)
+          : conversation.title;
+
+      sendSse(res, 'meta', { conversationId, title });
+    } catch (err) {
+      console.error('[chat] 会话持久化失败，本次改为无历史模式：', err);
+      conversationId = null;
+      history = [];
+    }
+  }
+
   // 情况 A：用户点完了澄清卡片的“确认并生成回答”
-  if (action?.name === 'submit_clarification') {
+  if (isAction) {
     if (typeof action.surfaceId === 'string') {
       sendSse(res, 'a2ui', {
         messages: [{ version: '1.0', deleteSurface: { surfaceId: action.surfaceId } }],
@@ -341,31 +530,47 @@ app.post('/api/chat', async (req, res) => {
     }
 
     if (!process.env.LLM_API_KEY) {
-      sendSse(res, 'text', {
-        text: `已收到你的澄清选择：${JSON.stringify(answersPayload)}。配置 LLM_API_KEY 后会继续生成最终方案。`,
-      });
+      const text = `已收到你的澄清选择：${JSON.stringify(answersPayload)}。配置 LLM_API_KEY 后会继续生成最终方案。`;
+      sendSse(res, 'text', { text });
       sendSse(res, 'done', {});
       res.end();
+      await persistAssistant(conversationId, text);
       return;
     }
 
-    await streamTextReply(res, buildFinalSystemPrompt(), buildFinalPrompt(prompt, answersPayload));
+    // 优先使用数据库中最后一条用户消息，刷新页面后也不会丢失原始需求
+    const latestUserPrompt =
+      [...history].reverse().find((message) => message.role === 'user')?.content ??
+      (typeof prompt === 'string' ? prompt : '');
+
+    const result = await streamTextReply(res, buildFinalSystemPrompt(), [
+      ...history,
+      { role: 'user', content: buildFinalPrompt(latestUserPrompt, answersPayload) },
+    ]);
+    await persistAssistant(conversationId, result.text);
     return;
   }
 
   // 情况 B：未配置 Key 时直接返回 Mock 澄清卡片，方便立刻测试交互
   if (!process.env.LLM_API_KEY) {
-    sendSse(res, 'text', { text: '你的需求还缺少几个关键信息，请先帮我确认一下：' });
+    const text = '你的需求还缺少几个关键信息，请先帮我确认一下：';
+    sendSse(res, 'text', { text });
     sendSse(res, 'a2ui', { messages: MOCK_CLARIFY_MESSAGES });
     sendSse(res, 'done', {});
     res.end();
+    await persistAssistant(conversationId, text, MOCK_CLARIFY_MESSAGES);
     return;
   }
 
   // 情况 C：已配置 LLM_API_KEY，流式调用大模型并用 A2UI 解析器逐段输出
-  await streamLlmReply(res, buildSystemPrompt(), typeof prompt === 'string' ? prompt : '');
+  const result = await streamLlmReply(res, buildSystemPrompt(), [
+    ...history,
+    { role: 'user', content: userPrompt },
+  ]);
+  await persistAssistant(conversationId, result.text, result.a2uiMessages);
 });
 
 app.listen(3001, () => {
   console.log('后端已启动: http://localhost:3001');
+  void initDb();
 });
