@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "streamdown": {
+      "commit": "fce220c2a1d9858960864d1b9b2814ef6491abb7",
+      "computedHash": "0afa0910d93f684a5441460dfcf9157c15783c0ce84cff0bb8cb3227e1a6515b",
+      "skillPath": "skills/streamdown/SKILL.md",
+      "source": "vercel/streamdown",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

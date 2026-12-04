@@ -11,45 +11,135 @@ import {
   injectBasicCatalogStyles,
   setMarkdownRenderer,
 } from '@a2ui/web_core/v1_0';
+import { code } from '@streamdown/code';
+import { cjk } from '@streamdown/cjk';
+import { mermaid } from '@streamdown/mermaid';
+import { Streamdown } from 'streamdown';
 import { CLARIFY_CATALOG_ID } from '../../shared/clarify-schema';
 import { ClarificationWizard } from './components/ClarificationWizard';
-import { getLatestClarifyAnswers } from './clarify-bridge';
+import { getLatestClarifyAnswers, getLatestPrompt, setLatestPrompt } from './clarify-bridge';
+import { streamSse } from './sse';
 
 injectBasicCatalogStyles();
 setMarkdownRenderer(renderMarkdown);
 
-// const clarifyCatalog = new Catalog<ReactCatalogComponent>(
-//   CLARIFY_CATALOG_ID,
-//   [ClarificationWizard],
-// );
+const streamdownPlugins = { code, mermaid, cjk };
+
 const clarifyCatalog = new Catalog<ReactCatalogComponent>(
   CLARIFY_CATALOG_ID,
-  '1.0', // 👈 这里也同步加上协议版本
+  '1.0',
   [ClarificationWizard],
 );
 
+type ChatRole = 'user' | 'assistant';
+
+interface ChatMessage {
+  id: string;
+  role: ChatRole;
+  text: string;
+  pending: boolean;
+}
+
+function createId(): string {
+  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 export default function App() {
   const [input, setInput] = useState('');
-  const [messages, setMessages] = useState<string[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [surfaces, setSurfaces] = useState<SurfaceModel<ReactCatalogComponent>[]>([]);
+  const [streaming, setStreaming] = useState(false);
+
+  const pushMessage = (role: ChatRole, text: string): string => {
+    const id = createId();
+    setMessages((prev) => [...prev, { id, role, text, pending: false }]);
+    return id;
+  };
+
+  const pushPendingAssistant = (): string => {
+    const id = createId();
+    setMessages((prev) => [...prev, { id, role: 'assistant', text: '', pending: true }]);
+    return id;
+  };
+
+  const appendAssistantText = (id: string, text: string) => {
+    setMessages((prev) =>
+      prev.map((message) =>
+        message.id === id ? { ...message, text: message.text + text } : message,
+      ),
+    );
+  };
+
+  const finishAssistant = (id: string) => {
+    setMessages((prev) =>
+      prev.flatMap((message) => {
+        if (message.id !== id) return [message];
+        // 只有 A2UI 卡片、没有文字时，不留下空气泡
+        if (!message.text) return [];
+        return [{ ...message, pending: false }];
+      }),
+    );
+  };
+
+  const runStream = async (
+    processor: MessageProcessor<ReactCatalogComponent>,
+    payload: Record<string, unknown>,
+  ) => {
+    const assistantId = pushPendingAssistant();
+    setStreaming(true);
+
+    try {
+      await streamSse('/api/chat', payload, async ({ event, data }) => {
+        const body = data ? (JSON.parse(data) as Record<string, unknown>) : {};
+
+        switch (event) {
+          case 'text':
+            if (typeof body.text === 'string') appendAssistantText(assistantId, body.text);
+            break;
+          case 'a2ui': {
+            const a2uiMessages = body.messages;
+            if (Array.isArray(a2uiMessages) && a2uiMessages.length > 0) {
+              await processor.processMessagesAsync(
+                a2uiMessages as Parameters<typeof processor.processMessagesAsync>[0],
+              );
+            }
+            break;
+          }
+          case 'warning':
+            appendAssistantText(
+              assistantId,
+              `\n\n⚠️ ${typeof body.message === 'string' ? body.message : '部分内容未通过校验'}`,
+            );
+            break;
+          case 'error':
+            throw new Error(typeof body.message === 'string' ? body.message : '服务端返回错误');
+          case 'done':
+            break;
+          default:
+            break;
+        }
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      appendAssistantText(assistantId, `\n\n❌ ${message}`);
+    } finally {
+      finishAssistant(assistantId);
+      setStreaming(false);
+    }
+  };
 
   const [processor] = useState(() => {
-    const proc = new MessageProcessor<ReactCatalogComponent>(
+    let proc: MessageProcessor<ReactCatalogComponent>;
+    proc = new MessageProcessor<ReactCatalogComponent>(
       [basicCatalog, clarifyCatalog],
-      async (action: ActionPayload) => {
-        const res = await fetch('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action,
-            answersPayload: getLatestClarifyAnswers(),
-          }),
+      (action: ActionPayload) => {
+        void runStream(proc, {
+          action,
+          prompt: getLatestPrompt(),
+          answersPayload: getLatestClarifyAnswers(),
         });
-        const data = await res.json();
-        if (data.replyText) setMessages((m) => [...m, `助手：${data.replyText}`]);
-        if (data.a2uiMessages?.length) {
-          await proc.processMessagesAsync(data.a2uiMessages);
-        }
       },
     );
     return proc;
@@ -65,48 +155,87 @@ export default function App() {
     };
   }, [processor]);
 
-  const handleSend = async () => {
-    if (!input.trim()) return;
-    setMessages((m) => [...m, `我：${input}`]);
-    const prompt = input;
-    setInput('');
+  const handleSend = () => {
+    const prompt = input.trim();
+    if (!prompt || streaming) return;
 
-    const res = await fetch('/api/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt }),
-    });
-    const data = await res.json();
-    if (data.replyText) setMessages((m) => [...m, `助手：${data.replyText}`]);
-    if (data.a2uiMessages?.length) {
-      await processor.processMessagesAsync(data.a2uiMessages);
-    }
+    setLatestPrompt(prompt);
+    setInput('');
+    pushMessage('user', prompt);
+    void runStream(processor, { prompt });
   };
 
   return (
-    <div style={{ maxWidth: 640, margin: '40px auto', fontFamily: 'sans-serif' }}>
-      <h2>A2UI 澄清助手 Demo</h2>
-      <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
+    <div className="mx-auto flex min-h-screen w-full max-w-2xl flex-col px-4 py-10 text-slate-800">
+      <header className="mb-6">
+        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+          A2UI Clarification Chat
+        </h1>
+        <p className="mt-1 text-sm text-slate-500">
+          流式回复 · 交互式澄清卡片 · Streamdown 渲染
+        </p>
+      </header>
+
+      <div className="mb-5 flex gap-2">
         <input
           value={input}
           onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) handleSend();
+          }}
           placeholder="试试输入：帮我做一个电商项目"
-          style={{ flex: 1, padding: '8px 12px', borderRadius: 8, border: '1px solid #ccc' }}
+          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10"
         />
-        <button onClick={handleSend} style={{ padding: '8px 16px', borderRadius: 8, cursor: 'pointer' }}>
-          发送
+        <button
+          onClick={handleSend}
+          disabled={streaming}
+          className="shrink-0 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-wait disabled:bg-blue-400"
+        >
+          {streaming ? '生成中…' : '发送'}
         </button>
       </div>
 
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
-        {messages.map((msg, i) => (
-          <div key={i} style={{ padding: 10, background: '#f9fafb', borderRadius: 8 }}>{msg}</div>
+      <div className="mb-5 flex flex-col gap-2.5">
+        {messages.map((message) => (
+          <div
+            key={message.id}
+            className={`rounded-xl px-4 py-3 text-sm leading-relaxed ${
+              message.role === 'user'
+                ? 'whitespace-pre-wrap bg-blue-50 text-slate-800'
+                : 'bg-white text-slate-700 ring-1 ring-slate-200'
+            }`}
+          >
+            <div
+              className={`mb-1 text-xs font-semibold ${
+                message.role === 'user' ? 'text-blue-700' : 'text-slate-500'
+              }`}
+            >
+              {message.role === 'user' ? '我' : '助手'}
+            </div>
+            {message.role === 'user' ? (
+              message.text
+            ) : message.text ? (
+              <Streamdown
+                className="text-sm"
+                plugins={streamdownPlugins}
+                caret="block"
+                isAnimating={message.pending}
+              >
+                {message.text}
+              </Streamdown>
+            ) : null}
+            {message.pending && !message.text && (
+              <span className="inline-block animate-pulse text-slate-400">正在思考…</span>
+            )}
+          </div>
         ))}
       </div>
 
-      {surfaces.map((surface) => (
-        <A2uiSurface key={surface.id} surface={surface} />
-      ))}
+      <div className="flex flex-col gap-4">
+        {surfaces.map((surface) => (
+          <A2uiSurface key={surface.id} surface={surface} />
+        ))}
+      </div>
     </div>
   );
 }

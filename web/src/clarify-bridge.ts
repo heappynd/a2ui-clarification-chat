@@ -5,6 +5,7 @@ export type ClarifyAnswerPayload = {
 };
 
 let latestAnswers: ClarifyAnswerPayload = { answers: {}, skipped: {} };
+let latestPrompt = '';
 
 export function setLatestClarifyAnswers(payload: ClarifyAnswerPayload) {
   latestAnswers = payload;
@@ -12,4 +13,12 @@ export function setLatestClarifyAnswers(payload: ClarifyAnswerPayload) {
 
 export function getLatestClarifyAnswers(): ClarifyAnswerPayload {
   return latestAnswers;
+}
+
+export function setLatestPrompt(prompt: string) {
+  latestPrompt = prompt;
+}
+
+export function getLatestPrompt(): string {
+  return latestPrompt;
 }

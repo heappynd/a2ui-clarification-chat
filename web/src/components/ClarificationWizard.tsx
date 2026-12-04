@@ -1,13 +1,21 @@
 // web/src/components/ClarificationWizard.tsx
 import { useState } from 'react';
 import { createComponentImplementation } from '@a2ui/react';
-import { ClarificationWizardApi, type QuestionItem } from '../../../shared/clarify-schema';
+import {
+  ClarificationWizardApi,
+  normalizeQuestionOptions,
+  type QuestionItem,
+  type QuestionItemInput,
+} from '../../../shared/clarify-schema';
 import { setLatestClarifyAnswers } from '../clarify-bridge';
 
 export const ClarificationWizard = createComponentImplementation(
   ClarificationWizardApi,
   ({ props }) => {
-    const questions = (props.questions ?? []) as QuestionItem[];
+    const questions: QuestionItem[] = ((props.questions ?? []) as QuestionItemInput[]).map((question) => ({
+      ...question,
+      options: normalizeQuestionOptions(question.options),
+    }));
     const [step, setStep] = useState(0);
     const [answers, setAnswers] = useState<Record<string, string[]>>({});
     const [skipped, setSkipped] = useState<Record<string, boolean>>({});
@@ -46,21 +54,24 @@ export const ClarificationWizard = createComponentImplementation(
     };
 
     return (
-      <div style={{ border: '1px solid #e5e7eb', borderRadius: 12, padding: 16, maxWidth: 440, background: '#fff' }}>
-        <div style={{ fontSize: 13, color: '#6b7280', marginBottom: 8 }}>
-          {props.heading ?? '请补充以下信息'}（{Math.min(step + 1, questions.length)}/{questions.length}）
+      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="mb-3 text-xs font-medium text-slate-500">
+          {props.heading ?? '请补充以下信息'}
+          <span className="ml-1.5 text-slate-400">
+            （{Math.min(step + 1, questions.length)}/{questions.length}）
+          </span>
         </div>
 
         {!isConfirmStep && currentQ ? (
           <>
-            <h3 style={{ margin: '0 0 12px', fontSize: 16 }}>
+            <h3 className="mb-4 flex items-center gap-2 text-base font-semibold text-slate-900">
               {currentQ.title}
-              <span style={{ marginLeft: 8, fontSize: 12, color: '#2563eb' }}>
+              <span className="rounded-full bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-600">
                 {currentQ.type === 'single' ? '单选' : '多选'}
               </span>
             </h3>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
+            <div className="mb-5 flex flex-col gap-2">
               {currentQ.options.map((opt) => {
                 const selected = (answers[currentQ.id] ?? []).includes(opt.value);
                 return (
@@ -68,15 +79,11 @@ export const ClarificationWizard = createComponentImplementation(
                     key={opt.value}
                     type="button"
                     onClick={() => handleSelect(currentQ.id, opt.value, currentQ.type)}
-                    style={{
-                      textAlign: 'left',
-                      padding: '8px 12px',
-                      borderRadius: 8,
-                      cursor: 'pointer',
-                      border: selected ? '1.5px solid #2563eb' : '1px solid #d1d5db',
-                      background: selected ? '#eff6ff' : '#fff',
-                      color: selected ? '#1d4ed8' : '#111827',
-                    }}
+                    className={`rounded-lg border px-3 py-2 text-left text-sm transition ${
+                      selected
+                        ? 'border-blue-600 bg-blue-50 text-blue-700'
+                        : 'border-slate-300 bg-white text-slate-900 hover:border-slate-400 hover:bg-slate-50'
+                    }`}
                   >
                     {opt.label}
                   </button>
@@ -84,16 +91,27 @@ export const ClarificationWizard = createComponentImplementation(
               })}
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 10, borderTop: '1px solid #f3f4f6' }}>
-              <button type="button" disabled={step === 0} onClick={() => setStep((s) => s - 1)}>
+            <div className="flex items-center justify-between border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                disabled={step === 0}
+                onClick={() => setStep((s) => s - 1)}
+                className="rounded-lg px-3 py-1.5 text-sm text-slate-600 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+              >
                 上一题
               </button>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button type="button" onClick={handleSkip}>跳过</button>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={handleSkip}
+                  className="rounded-lg px-3 py-1.5 text-sm text-slate-600 transition hover:bg-slate-100"
+                >
+                  跳过
+                </button>
                 <button
                   type="button"
                   onClick={() => setStep((s) => s + 1)}
-                  style={{ background: '#2563eb', color: '#fff', border: 'none', borderRadius: 6, padding: '6px 12px', cursor: 'pointer' }}
+                  className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700"
                 >
                   {step === questions.length - 1 ? '去确认' : '下一题'}
                 </button>
@@ -102,21 +120,27 @@ export const ClarificationWizard = createComponentImplementation(
           </>
         ) : (
           <>
-            <h3 style={{ margin: '0 0 12px', fontSize: 16 }}>请确认你的选择</h3>
-            <ul style={{ fontSize: 14, paddingLeft: 18, marginBottom: 16 }}>
+            <h3 className="mb-3 text-base font-semibold text-slate-900">请确认你的选择</h3>
+            <ul className="mb-5 space-y-2 text-sm text-slate-600">
               {questions.map((q) => (
-                <li key={q.id} style={{ marginBottom: 6 }}>
-                  <strong>{q.title}：</strong>
+                <li key={q.id}>
+                  <strong className="font-medium text-slate-800">{q.title}：</strong>
                   {skipped[q.id] ? '已跳过' : (answers[q.id] ?? []).join('、') || '未选择'}
                 </li>
               ))}
             </ul>
-            <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 10, borderTop: '1px solid #f3f4f6' }}>
-              <button type="button" onClick={() => setStep(questions.length - 1)}>返回修改</button>
+            <div className="flex items-center justify-between border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                onClick={() => setStep(questions.length - 1)}
+                className="rounded-lg px-3 py-1.5 text-sm text-slate-600 transition hover:bg-slate-100"
+              >
+                返回修改
+              </button>
               <button
                 type="button"
                 onClick={handleConfirm}
-                style={{ background: '#16a34a', color: '#fff', border: 'none', borderRadius: 6, padding: '6px 14px', cursor: 'pointer' }}
+                className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-sm font-medium text-white transition hover:bg-emerald-700"
               >
                 确认并生成回答
               </button>
