@@ -9,7 +9,8 @@
 - **类 DeepSeek 布局**：左侧历史会话列表，右侧对话区，支持新建、切换、删除会话，移动端自动折叠侧边栏
 - **历史记录持久化**：PostgreSQL 保存会话与消息，刷新或换设备后仍可恢复
 - **多轮上下文**：后续提问会带上当前会话的历史消息
-- **交互式澄清卡片**：A2UI 动态渲染 2–3 个单选 / 多选问题，支持上一题、跳过、确认；未确认的卡片刷新后仍会恢复
+- **交互式澄清卡片**：A2UI 动态渲染 2–3 个单选 / 多选问题，支持上一题、跳过、确认
+- **卡片保留与回放**：确认后卡片不会消失，而是转为只读摘要并保留用户选择；刷新、切换会话后仍能看到；未确认的卡片刷新后会恢复为可交互状态
 - **SSE 流式回复**：前端用 `fetch` + `ReadableStream` 解析标准 SSE，支持手动停止生成
 - **最终方案纯 Markdown**：确认后不再经过 A2UI/Express DSL 解析，直接流式输出 Markdown
 - **Streamdown 渲染**：代码高亮、Mermaid 流程图、CJK 标点支持
@@ -31,9 +32,9 @@
 1. 用户输入需求，前端 `POST /api/chat`，请求体为 `{ prompt, conversationId? }`
 2. 服务端创建或复用会话，先把用户消息写入数据库，再发 `meta` 事件返回 `conversationId`
 3. 后端调用 LLM 流式接口，并用 A2UI 的 Express DSL 解析器识别澄清卡片
-4. 前端通过 `a2ui` 事件渲染卡片；未确认的卡片会以 `payload` 存在消息里，刷新后可恢复
-5. 用户确认后，前端发送 `{ action, prompt, answersPayload, conversationId }`
-6. 后端把卡片标记为已解决、删除 surface，再以纯文本 SSE 流式输出最终 Markdown
+4. 前端通过 `a2ui` 事件渲染卡片；卡片定义以 `payload` 存在消息里，刷新后可恢复
+5. 用户确认后，前端把当前卡片就地转为只读摘要；后端把用户选择写入该消息的 `payload.answers`，再以纯文本 SSE 流式输出最终 Markdown
+6. 刷新或切换会话时，已确认 / 已跳过的卡片按消息顺序以只读摘要展示；未确认的卡片恢复为交互状态
 7. 前端用 Streamdown 渲染最终方案；服务端把助手消息写入数据库
 
 ## SSE 事件
@@ -153,7 +154,7 @@ cd web && pnpm build
 后端启动时会自动建表：
 
 - `conversations`：`id`（uuid）、`title`、`created_at`、`updated_at`
-- `messages`：`id`、`conversation_id`、`role`、`content`、`payload`（jsonb，保存 A2UI 消息与是否已解决）、`created_at`
+- `messages`：`id`、`conversation_id`、`role`、`content`、`payload`（jsonb，保存 A2UI 卡片、`resolved` 状态、用户选择 `answers`）、`created_at`
 
 如果数据库暂时不可用，服务端会重试连接；在此期间聊天仍可使用，但历史记录功能会提示未连接。
 

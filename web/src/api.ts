@@ -6,9 +6,16 @@ export interface ConversationSummary {
   updatedAt: string;
 }
 
+export interface ClarifyAnswers {
+  answers?: Record<string, string[]>;
+  skipped?: Record<string, boolean>;
+}
+
 export interface MessagePayload {
   a2uiMessages?: unknown[];
   resolved?: boolean;
+  abandoned?: boolean;
+  answers?: ClarifyAnswers;
 }
 
 export interface StoredMessage {

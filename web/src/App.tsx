@@ -23,9 +23,15 @@ import {
   type ConversationDetail,
   type ConversationSummary,
 } from './api';
+import { ClarificationSummary } from './components/ClarificationSummary';
 import { ClarificationWizard } from './components/ClarificationWizard';
 import { MenuIcon, PlusIcon, SendIcon, SparkIcon, StopIcon } from './components/icons';
 import { Sidebar } from './components/Sidebar';
+import {
+  clarificationFromA2ui,
+  clarificationFromPayload,
+  type ClarificationCardData,
+} from './clarify-card';
 import { getLatestClarifyAnswers, getLatestPrompt, setLatestPrompt } from './clarify-bridge';
 import { streamSse } from './sse';
 
@@ -66,6 +72,7 @@ interface ChatMessage {
   role: ChatRole;
   text: string;
   pending: boolean;
+  clarification?: ClarificationCardData;
 }
 
 const SUGGESTIONS = [
@@ -141,6 +148,10 @@ export default function App() {
         role: message.role,
         text: message.content,
         pending: false,
+        clarification:
+          message.role === 'assistant'
+            ? clarificationFromPayload(message.payload) ?? undefined
+            : undefined,
       })),
     );
     setActiveConversationId(conversation.id);
@@ -148,7 +159,7 @@ export default function App() {
     const lastUser = [...conversation.messages].reverse().find((message) => message.role === 'user');
     if (lastUser?.content) setLatestPrompt(lastUser.content);
 
-    // 刷新后恢复还没确认的澄清卡片；已确认的卡片不再出现
+    // 刷新后恢复还没确认的交互卡片；已确认的卡片以只读摘要显示
     for (const message of conversation.messages) {
       const a2uiMessages = message.payload?.a2uiMessages;
       if (
@@ -244,8 +255,8 @@ export default function App() {
     setMessages((prev) =>
       prev.flatMap((message) => {
         if (message.id !== id) return [message];
-        // 只有 A2UI 卡片、没有文字时，不留下空气泡
-        if (!message.text) return [];
+        // 只有 A2UI 卡片、没有文字时也要保留，卡片需要继续展示
+        if (!message.text && !message.clarification) return [];
         return [{ ...message, pending: false }];
       }),
     );
@@ -253,6 +264,34 @@ export default function App() {
 
   const runStream = async (payload: Record<string, unknown>) => {
     if (streaming) return;
+
+    // 用户点“确认并生成回答”：把当前交互卡片就地转成只读摘要
+    const action = payload.action as { name?: string } | undefined;
+    if (action?.name === 'submit_clarification') {
+      const answersPayload = (payload.answersPayload ?? getLatestClarifyAnswers()) as {
+        answers?: Record<string, string[]>;
+        skipped?: Record<string, boolean>;
+      };
+      setMessages((prev) => {
+        let target = -1;
+        prev.forEach((message, index) => {
+          if (message.clarification && !message.clarification.resolved) target = index;
+        });
+        if (target === -1) return prev;
+        return prev.map((message, index) => {
+          if (index !== target || !message.clarification) return message;
+          return {
+            ...message,
+            clarification: {
+              ...message.clarification,
+              resolved: true,
+              answers: answersPayload.answers ?? {},
+              skipped: answersPayload.skipped ?? {},
+            },
+          };
+        });
+      });
+    }
 
     const assistantId = pushPendingAssistant();
     setStreaming(true);
@@ -298,6 +337,15 @@ export default function App() {
                   a2uiMessages as Parameters<typeof processorRef.current.processMessagesAsync>[0],
                 );
                 setSurfaces(Array.from(processorRef.current.getSurfaces().values()));
+
+                const card = clarificationFromA2ui(a2uiMessages);
+                if (card) {
+                  setMessages((prev) =>
+                    prev.map((message) =>
+                      message.id === assistantId ? { ...message, clarification: card } : message,
+                    ),
+                  );
+                }
               }
               break;
             }
@@ -344,6 +392,17 @@ export default function App() {
 
     setLatestPrompt(prompt);
     setInput('');
+    // 用户没确认卡片、直接发了新问题：旧卡片就地转成“已跳过”并保留
+    setMessages((prev) =>
+      prev.map((message) =>
+        message.clarification && !message.clarification.resolved
+          ? {
+              ...message,
+              clarification: { ...message.clarification, resolved: true, abandoned: true },
+            }
+          : message,
+      ),
+    );
     clearSurfaces();
     pushMessage('user', prompt);
     setSidebarOpen(false);
@@ -396,9 +455,12 @@ export default function App() {
     conversations.find((conversation) => conversation.id === activeConversationId)?.title ??
     '新对话';
 
-  const visibleMessages = messages.filter(
-    (message) => message.role === 'user' || message.text || message.pending,
-  );
+  const visibleMessages = messages.filter((message) => {
+    if (message.role === 'user') return true;
+    if (message.text || message.pending) return true;
+    // 未确认的交互卡片由底部 surface 渲染，这里不再留空头像
+    return Boolean(message.clarification?.resolved);
+  });
 
   return (
     <div className="flex h-dvh overflow-hidden bg-white text-slate-800">
@@ -517,6 +579,12 @@ export default function App() {
                             正在思考…
                           </div>
                         ) : null}
+
+                        {message.clarification?.resolved && (
+                          <div className={message.text ? 'mt-3' : ''}>
+                            <ClarificationSummary card={message.clarification} />
+                          </div>
+                        )}
                       </div>
                     </div>
                   ),

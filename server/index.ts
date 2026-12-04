@@ -500,7 +500,11 @@ app.post('/api/chat', async (req, res) => {
       history = await loadHistory(conversationId);
 
       if (isAction) {
-        await resolveClarifications(conversationId);
+        const answers =
+          answersPayload && typeof answersPayload === 'object'
+            ? (answersPayload as Record<string, unknown>)
+            : null;
+        await resolveClarifications(conversationId, answers);
       } else if (userPrompt) {
         await addMessage(conversationId, 'user', userPrompt);
         await touchConversationTitle(conversationId, userPrompt);

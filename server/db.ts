@@ -249,8 +249,35 @@ export async function touchConversationTitle(id: string, prompt: string): Promis
   );
 }
 
-/** 用户确认澄清卡片后，把该会话里未处理的卡片标记为已解决，刷新时不再出现。 */
-export async function resolveClarifications(conversationId: string): Promise<void> {
+/**
+ * 用户确认澄清卡片后，把未处理的卡片标记为已解决，并记录用户的选择。
+ * 传入 answers 时代表用户确认；不传代表用户直接发了新问题，卡片按“已跳过”保留。
+ * 卡片会留在消息里，刷新后仍能以只读摘要展示。
+ */
+export async function resolveClarifications(
+  conversationId: string,
+  answers?: Record<string, unknown> | null,
+): Promise<void> {
+  const key = answers ? 'answers' : 'abandoned';
+  const value = answers ? JSON.stringify(answers) : 'true';
+
+  await query(
+    `WITH latest AS (
+       SELECT id
+         FROM messages
+        WHERE conversation_id = $1
+          AND payload IS NOT NULL
+          AND payload ? 'a2uiMessages'
+          AND COALESCE((payload->>'resolved')::boolean, false) = false
+        ORDER BY id DESC
+        LIMIT 1
+     )
+     UPDATE messages
+        SET payload = jsonb_set(payload, ARRAY[$2::text], $3::jsonb, true)
+      WHERE id IN (SELECT id FROM latest)`,
+    [conversationId, key, value],
+  );
+
   await query(
     `UPDATE messages
         SET payload = jsonb_set(payload, '{resolved}', 'true'::jsonb, true)
